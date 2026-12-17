@@ -1,5 +1,3 @@
-import JSZip from "https://esm.sh/jszip@3.10.1";
-
 const MAX_IMAGE_PX = 1200; // Max width or height (preserves aspect ratio)
 const MIN_IMAGE_PX = 300; // Minimum width and height
 const MAX_ASPECT_RATIO = 3.0; // Rejects e.g. >3:1 ultra-wide or <1:3 ultra-tall images
@@ -7,6 +5,16 @@ const SOFT_MAX_BYTES = 1024 * 1024; // 1 MB fallback target if a busy image is s
 const INITIAL_QUALITY = 0.85;
 const MIN_QUALITY = 0.45;
 const MIN_WORD_COUNT = 5;
+
+function getJSZip() {
+  const zipLib = typeof globalThis !== "undefined" ? globalThis.JSZip : undefined;
+  if (!zipLib) {
+    throw new Error(
+      "JSZip is not loaded. Include jszip.min.js in your HTML before doc-uploader.js."
+    );
+  }
+  return zipLib;
+}
 
 function showError(errorEl, messages) {
   const list = Array.isArray(messages) ? messages : [messages];
@@ -62,8 +70,8 @@ function replaceExtension(filename, newExt) {
 }
 
 /**
- * Draws the image onto a canvas capped at 1200x1200 (preserving aspect ratio)
- * and chooses whichever of JPEG or WebP yields the smaller file size.
+ * Resizes an image proportionally to at most 1200x1200 px and chooses
+ * whichever of JPEG or WebP produces the smaller file size.
  */
 async function optimizeImageBlob(blob, originalName) {
   const bitmap = await createImageBitmap(blob);
@@ -97,11 +105,9 @@ async function optimizeImageBlob(blob, originalName) {
     throw new Error(`Could not encode resized image for "${originalName}".`);
   }
 
-  // Pick whichever format produced the smaller byte size
   candidates.sort((a, b) => a.blob.size - b.blob.size);
   let winner = candidates[0];
 
-  // Gentle quality step-down fallback only if the best format still exceeds 1 MB
   let quality = INITIAL_QUALITY;
   while (winner.blob.size > SOFT_MAX_BYTES && quality > MIN_QUALITY) {
     quality = Number((quality - 0.1).toFixed(2));
@@ -160,6 +166,8 @@ function validateOdtXml(xmlString) {
     "s",
     "tab",
     "line-break",
+    "sequence-decls",
+    "sequence-decl",
   ]);
 
   const disallowedLocalNames = new Set([
@@ -250,6 +258,7 @@ function validateDocxXml(xmlString) {
 }
 
 export async function unpackAndValidateDocument(file) {
+  const JSZip = getJSZip();
   const lowerName = file.name.toLowerCase();
   const isOdt = lowerName.endsWith(".odt");
   const isDocx = lowerName.endsWith(".docx");
@@ -311,7 +320,10 @@ export async function unpackAndValidateDocument(file) {
       }
 
       const optimized = await optimizeImageBlob(rawBlob, shortName);
-      processedImages.push(optimized);
+      processedImages.push({
+        ...optimized,
+        archiveName: entry.name,
+      });
     } catch (err) {
       errors.push(`Image "${shortName}" could not be processed: ${err.message}`);
     }
@@ -337,6 +349,9 @@ export async function unpackAndValidateDocument(file) {
   };
 }
 
+/**
+ * Sends extracted XML and images to the Worker and returns the HTML response string.
+ */
 export async function sendExtractedFiles(payload, uploadUrl) {
   const formData = new FormData();
   formData.append("format", payload.format);
@@ -352,40 +367,53 @@ export async function sendExtractedFiles(payload, uploadUrl) {
     body: formData,
   });
 
+  const htmlText = await response.text();
   if (!response.ok) {
-    const bodyText = await response.text().catch(() => "");
-    throw new Error(`Upload failed (${response.status}): ${bodyText || response.statusText}`);
+    throw new Error(`Server returned ${response.status}: ${htmlText || response.statusText}`);
   }
 
-  return response.json().catch(() => ({ ok: true }));
+  return htmlText;
 }
 
-export function initDocumentUploader({ inputEl, errorEl, statusEl, uploadUrl }) {
+/**
+ * Wires up file input, error box, status text, and target HTML output container.
+ */
+export function initDocumentUploader({ inputEl, errorEl, statusEl, outputEl, uploadUrl }) {
   inputEl.addEventListener("change", async (event) => {
     const file = event.target.files?.[0];
     clearError(errorEl);
-    statusEl.textContent = "";
+    if (statusEl) statusEl.textContent = "";
+    if (outputEl) outputEl.innerHTML = "";
 
     if (!file) return;
 
-    statusEl.textContent = "Validating and resizing images...";
+    if (statusEl) statusEl.textContent = "Validating and resizing images...";
 
     try {
       const result = await unpackAndValidateDocument(file);
 
       if (!result.ok) {
-        statusEl.textContent = "";
+        if (statusEl) statusEl.textContent = "";
         showError(errorEl, result.errors);
         inputEl.value = "";
         return;
       }
 
-      statusEl.textContent = `Uploading ${result.payload.images.length} optimized image(s) and XML...`;
-      await sendExtractedFiles(result.payload, uploadUrl);
-      statusEl.textContent = "Document extracted, optimized, and uploaded successfully.";
+      if (statusEl) {
+        statusEl.textContent = `Uploading ${result.payload.images.length} image(s) and XML to Worker...`;
+      }
+
+      const htmlFragment = await sendExtractedFiles(result.payload, uploadUrl);
+
+      if (outputEl) {
+        outputEl.innerHTML = htmlFragment;
+      }
+      if (statusEl) {
+        statusEl.textContent = "Done.";
+      }
       inputEl.value = "";
     } catch (err) {
-      statusEl.textContent = "";
+      if (statusEl) statusEl.textContent = "";
       showError(errorEl, err.message || "Unexpected error while processing file.");
       inputEl.value = "";
     }

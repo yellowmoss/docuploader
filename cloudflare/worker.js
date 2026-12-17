@@ -32,6 +32,11 @@ function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
+function renderInlineImg(img) {
+  img._used = true;
+  return `<img src="${img.dataUrl}" alt="${escapeHtml(img.name)}" style="max-width:100%;height:auto;display:block;margin:0.75rem 0;">`;
+}
+
 /**
  * Lightweight ODT content.xml -> HTML converter tailored for headings,
  * paragraphs, lists, and inline images.
@@ -39,11 +44,9 @@ function arrayBufferToBase64(buffer) {
 function odtXmlToHtml(xmlText, imageMap) {
   const bodyMatch = xmlText.match(/<office:text\b[^>]*>([\s\S]*?)<\/office:text>/i);
   const scope = bodyMatch ? bodyMatch[1] : xmlText;
-  // Strip sequence declarations
   const cleaned = scope.replace(/<text:sequence-decls\b[\s\S]*?<\/text:sequence-decls>/gi, "");
 
   const parts = [];
-  // Match top-level headings, paragraphs, and lists
   const blockRegex = /<(text:h|text:p|text:list)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
   let match;
 
@@ -81,7 +84,6 @@ function odtXmlToHtml(xmlText, imageMap) {
 
 function renderOdtInline(fragment, imageMap) {
   let out = "";
-  // Tokenize image tags, line breaks, spaces, and text/other tags
   const tokenRegex =
     /(<draw:image\b[^>]*\/?>|<text:line-break\s*\/?>|<text:s\b[^>]*\/?>|<[^>]+>|[^<]+)/gi;
   let tok;
@@ -92,8 +94,8 @@ function renderOdtInline(fragment, imageMap) {
       const hrefMatch = piece.match(/xlink:href=["']([^"']+)["']/i);
       const href = hrefMatch?.[1] || "";
       const img = findImage(imageMap, href);
-      if (img) {
-        out += `<img src="${img.dataUrl}" alt="${escapeHtml(img.name)}" style="max-width:100%;height:auto;display:block;margin:0.75rem 0;">`;
+      if (img && !img._used) {
+        out += renderInlineImg(img);
       }
     } else if (/^<text:line-break\b/i.test(piece)) {
       out += "<br>";
@@ -102,7 +104,6 @@ function renderOdtInline(fragment, imageMap) {
       const count = Math.max(1, Number(cMatch?.[1] || "1"));
       out += "&nbsp;".repeat(count);
     } else if (piece.startsWith("<")) {
-      // Ignore other structural/span tags while preserving their inner text tokens
       continue;
     } else {
       out += escapeHtml(unescapeXmlText(piece));
@@ -121,7 +122,7 @@ function docxXmlToHtml(xmlText, imageMap) {
   const body = bodyMatch ? bodyMatch[1] : xmlText;
 
   const parts = [];
-  let activeList = null; // { ordered: boolean, items: string[] }
+  let activeList = null;
 
   const flushList = () => {
     if (activeList && activeList.items.length > 0) {
@@ -187,12 +188,10 @@ function renderDocxInline(fragment, imageMap) {
     }
   }
 
-  // Append any uploaded images at the end if referenced or if present in a drawing paragraph
   if (/<w:drawing\b|<w:pict\b/i.test(fragment)) {
     for (const img of imageMap.values()) {
       if (!img._used) {
-        img._used = true;
-        out += `<img src="${img.dataUrl}" alt="${escapeHtml(img.name)}" style="max-width:100%;height:auto;display:block;margin:0.75rem 0;">`;
+        out += renderInlineImg(img);
       }
     }
   }
@@ -246,8 +245,7 @@ export default {
           const mime = value.type || "image/jpeg";
           const name = value.name || "image";
           const dataUrl = `data:${mime};base64,${arrayBufferToBase64(buf)}`;
-          const entry = { name, dataUrl, _used: false };
-          imageMap.set(name, entry);
+          imageMap.set(name, { name, dataUrl, _used: false });
         }
       }
 
@@ -255,21 +253,9 @@ export default {
       const bodyHtml =
         format === "docx" ? docxXmlToHtml(xmlText, imageMap) : odtXmlToHtml(xmlText, imageMap);
 
-      // Append any remaining uploaded images not already placed inline
-      const leftoverImages = [];
-      for (const img of imageMap.values()) {
-        if (!img._used) {
-          img._used = true;
-          leftoverImages.push(
-            `<img src="${img.dataUrl}" alt="${escapeHtml(img.name)}" style="max-width:100%;height:auto;display:block;margin:0.75rem 0;">`
-          );
-        }
-      }
-
       const htmlResponse = [
         `<p><strong>Here is your document:</strong></p>`,
         bodyHtml,
-        ...leftoverImages,
       ]
         .filter(Boolean)
         .join("\n");
